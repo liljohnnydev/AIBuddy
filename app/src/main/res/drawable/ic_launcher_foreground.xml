@@ -1,0 +1,37 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Rose Stem and Leaves -->
+    <path
+        android:fillColor="#2E7D32"
+        android:pathData="M54,90 L54,60 C54,60 50,70 40,70 C40,70 45,60 54,60 L54,90 Z" />
+    <path
+        android:fillColor="#2E7D32"
+        android:pathData="M54,75 L54,60 C54,60 58,70 68,70 C68,70 63,60 54,60 L54,75 Z" />
+    <path
+        android:fillColor="#1B5E20"
+        android:pathData="M53,90 L55,90 L55,50 L53,50 Z" />
+
+    <!-- Outer Petals -->
+    <path
+        android:fillColor="#C62828"
+        android:pathData="M54,55 C40,55 30,45 30,35 C30,25 40,15 54,15 C68,15 78,25 78,35 C78,45 68,55 54,55 Z" />
+
+    <!-- Inner Petals for layers -->
+    <path
+        android:fillColor="#E53935"
+        android:pathData="M54,50 C45,50 38,43 38,35 C38,27 45,20 54,20 C63,20 70,27 70,35 C70,43 63,50 54,50 Z" />
+
+    <path
+        android:fillColor="#F44336"
+        android:pathData="M54,45 C48,45 44,40 44,35 C44,30 48,25 54,25 C60,25 64,30 64,35 C64,40 60,45 54,45 Z" />
+
+    <!-- Center bud detail -->
+    <path
+        android:fillColor="#B71C1C"
+        android:pathData="M54,38 C52,38 51,36 51,35 C51,33 52,32 54,32 C56,32 57,33 57,35 C57,36 56,38 54,38 Z" />
+
+</vector>

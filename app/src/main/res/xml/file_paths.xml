@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="my_files" path="." />
+    <cache-path name="my_cache" path="." />
+    <external-files-path name="my_external_files" path="." />
+    <!-- Add external-path to support public directories if needed,
+         though we should avoid using UpdateReceiver for non-APK files -->
+    <external-path name="external_storage" path="." />
+</paths>
