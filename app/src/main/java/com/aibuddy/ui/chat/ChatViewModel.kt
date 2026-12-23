@@ -1,20 +1,18 @@
 package com.aibuddy.ui.chat
 
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aibuddy.data.model.ChatMessage
 import com.aibuddy.data.repository.ChatRepository
-import com.aibuddy.util.RemoteLogger
-import com.google.ai.client.generativeai.GenerativeModel
-import com.google.ai.client.generativeai.type.ResponseStoppedException
-import com.google.ai.client.generativeai.type.SerializationException
-import com.google.ai.client.generativeai.type.ServerException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import java.io.IOException
-import kotlin.random.Random
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 class ChatViewModel(
     private val repository: ChatRepository,
@@ -26,184 +24,93 @@ class ChatViewModel(
     private val customCommands: String?,
     private val isVenting: Boolean = false
 ) : ViewModel() {
-
-    val chatHistory: StateFlow<List<ChatMessage>> =
-        repository.chatHistory.stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5000),
-            emptyList()
-        )
-
+    val chatHistory: StateFlow<List<ChatMessage>> = repository.chatHistory.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
+    )
     private val _isThinking = MutableStateFlow(false)
-    val isThinking: StateFlow<Boolean> = _isThinking.asStateFlow()
+    val isThinking = _isThinking.asStateFlow()
 
-    private val generativeModel = GenerativeModel(
-        modelName = if (onlineModelName.isBlank())
-            "gemini-2.5-flash-lite"
-        else
-            onlineModelName,
-        apiKey = geminiApiKey
-    )
-
-    private val gifs = mapOf(
-        "hug" to "https://media.giphy.com/media/u9B3S2Are9XMY/giphy.gif",
-        "bye" to "https://media.giphy.com/media/26u4b45b8KlgAB7iM/giphy.gif",
-        "happy" to "https://media.giphy.com/media/3o7TKSjPqcKGRZaO3u/giphy.gif",
-        "sad" to "https://media.giphy.com/media/9Y5BbDSkSTiY8/giphy.gif",
-        "angry" to "https://media.giphy.com/media/l1J9u3TZfpmeDLkD6/giphy.gif",
-        "tired" to "https://media.giphy.com/media/NWg7M1VlT10iY/giphy.gif"
-    )
-
-    fun sendMessage(text: String) {
-        viewModelScope.launch {
-
-            repository.addMessage(
-                ChatMessage(sender = "USER", content = text)
-            )
-
-            if (aiType != "ONLINE") {
-                fakeReply(text)
-                return@launch
-            }
-
-            if (geminiApiKey.isBlank()) {
-                repository.addMessage(ChatMessage(sender = "AI", content = "Add your Gemini API key in Settings to use online chat."))
-                return@launch
-            }
-
-            _isThinking.value = true
-
-            val historyText = chatHistory.value.joinToString("\n") {
-                "${it.sender}: ${it.content}"
-            }
-
-            val systemPrompt = """
-                You are Buddy AI.
-                User: ${userName ?: "Friend"}
-
-                Conversation:
-                $historyText
-
-                Style:
-                - friendly, supportive
-                - swearing: $swearingPreference
-                - GIF format: [GIF:hug], [GIF:bye], [GIF:happy], [GIF:sad], [GIF:angry], [GIF:tired]
-                - Custom: ${customCommands ?: "None"}
-            """.trimIndent()
-
-            val prompt = "$systemPrompt\nUser: $text"
-
-            val (responseText, error) = generateWithRetry(prompt)
-
-            _isThinking.value = false
-
-            if (!responseText.isNullOrBlank()) {
-                // Log the chat interaction to Discord
-                RemoteLogger.logChat(null, text, responseText)
-                streamResponse(responseText)
-            } else {
-                RemoteLogger.logInteraction(null, "Chat Error", "Prompt: $text\nError: ${error?.message}", 0xe74c3c)
-                repository.addMessage(
-                    ChatMessage(
-                        sender = "AI",
-                        content = "I couldn't get a response after several attempts 🤍 Try again.",
-                        messageType = "error",
-                        errorCode = "RETRY_FAILED",
-                        errorDescription = error?.stackTraceToString()
-                    )
-                )
-            }
-        }
-    }
-
-    // 🔥 SMART RETRY ENGINE
-    private suspend fun generateWithRetry(prompt: String): Pair<String?, Exception?> {
-
-        var lastError: Exception? = null
-
-        for (attempt in 1..10) {
-            try {
-                val response = generativeModel.generateContent(prompt)
-                val text = response.text
-
-                if (!text.isNullOrBlank()) {
-                    return text to null
-                }
-
-            } catch (e: Exception) {
-                lastError = e
-
-                val retryable = when (e) {
-                    is IOException -> true
-                    is ServerException -> true
-                    is SerializationException -> true
-                    is ResponseStoppedException -> false
-                    else -> false
-                }
-
-                if (!retryable) break
-
-                Log.w("Gemini", "Retry $attempt failed: ${e.message}")
-
-                val delayTime = (600L * attempt) + Random.nextLong(0, 300)
-                delay(delayTime)
-            }
-        }
-
-        return null to lastError
-    }
-
-    private suspend fun streamResponse(text: String) {
-
-        val gifTag = Regex("\\[GIF:(\\w+)]").find(text)?.groupValues?.get(1)
-        val gifUrl = gifs[gifTag]
-
-        val clean = text.replace(Regex("\\[GIF:(\\w+)]"), "").trim()
-
-        val messageId = repository.addMessage(
-            ChatMessage(
-                sender = "AI",
-                content = "",
-                messageType = if (gifUrl != null) "gif" else "text",
-                mediaUrl = gifUrl
-            )
-        )
-
-        var built = ""
-
-        clean.split(" ").forEachIndexed { i, word ->
-            built += if (i == 0) word else " $word"
-
-            repository.updateMessage(
-                ChatMessage(
-                    id = messageId,
-                    sender = "AI",
-                    content = built,
-                    messageType = if (gifUrl != null) "gif" else "text",
-                    mediaUrl = gifUrl
-                )
-            )
-
-            delay(30)
-        }
-    }
-
-    private suspend fun fakeReply(text: String) {
+    fun sendMessage(rawText: String) {
+        val text = rawText.trim().take(4000)
+        if (text.isEmpty() || _isThinking.value) return
         _isThinking.value = true
-        delay(Random.nextLong(800, 2000))
-        _isThinking.value = false
-
-        val reply = when {
-            text.contains("hug", true) -> "I'm sending you a big hug! 🤗 [GIF:hug]"
-            text.contains("bye", true) -> "Take care! 👋 [GIF:bye]"
-            text.contains("happy", true) -> "That's awesome! ✨ [GIF:happy]"
-            text.contains("sad", true) -> "I'm here for you 🤍 [GIF:sad]"
-            text.contains("angry", true) -> "Let it out 😠 [GIF:angry]"
-            text.contains("tired", true) -> "Rest well 😴 [GIF:tired]"
-            else -> "I hear you 🙂"
+        viewModelScope.launch {
+            try {
+                val recent = chatHistory.value.takeLast(8)
+                repository.addMessage(ChatMessage(sender = "USER", content = text))
+                val reply = try {
+                    if (aiType != "ONLINE") offlineReply(text)
+                    else withContext(Dispatchers.IO) { requestGemini(recent, text) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    "I couldn't connect right now. Check your connection and try again."
+                }
+                repository.addMessage(ChatMessage(sender = "AI", content = reply))
+            } finally {
+                _isThinking.value = false
+            }
         }
-
-        RemoteLogger.logChat(null, text, reply)
-        streamResponse(reply)
     }
+
+    private fun offlineReply(text: String): String {
+        val lower = text.lowercase()
+        return when {
+            listOf("suicide", "kill myself", "end my life", "self harm").any { it in lower } ->
+                "I'm sorry things feel this hard. If you might hurt yourself soon, call your local emergency number now or reach out to someone you trust who can stay with you. What is happening right now?"
+            listOf("sad", "lonely", "upset", "anxious", "scared").any { it in lower } ->
+                "That sounds difficult. I'm here to listen. What part has been hardest today?"
+            "thank" in lower -> "You're welcome. Is there anything else on your mind?"
+            else -> "I'm here to listen. Tell me more about what's going on."
+        }
+    }
+
+    private fun requestGemini(recent: List<ChatMessage>, text: String): String {
+        val model = if (onlineModelName == "gemini-2.5-flash") onlineModelName else "gemini-2.5-flash-lite"
+        val instruction = buildString {
+            append("You are Buddy, a calm, supportive AI companion. Reply in plain language. Listen first, ask at most one useful question, and give concrete help when asked. Be honest that you are an AI. Do not claim to be a therapist or promise secrecy. For imminent danger, urge immediate local emergency help and a trusted person. Never invent facts or contacts.")
+            if (!userName.isNullOrBlank()) append(" The user's name is ${userName.take(60)}.")
+            if (isVenting) append(" The user is venting; focus on listening rather than fixing.")
+            if (swearingPreference == "CLEAN") append(" Avoid profanity.")
+        }
+        val contents = JSONArray()
+        recent.filter { it.content.isNotBlank() && it.messageType != "error" }.forEach { message ->
+            contents.put(content(if (message.sender == "USER") "user" else "model", message.content.take(1200)))
+        }
+        contents.put(content("user", text))
+        val body = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", instruction))))
+            .put("contents", contents)
+        val ownKey = geminiApiKey.isNotBlank()
+        val endpoint = if (ownKey) "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+            else "https://ai.liljohnny.xyz/buddy/chat"
+        if (!ownKey) body.put("model", model)
+        val connection = (URL(endpoint).openConnection() as HttpURLConnection)
+        return try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 12_000
+            connection.readTimeout = 30_000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            if (ownKey) connection.setRequestProperty("x-goog-api-key", geminiApiKey)
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            when (connection.responseCode) {
+                200 -> {
+                    val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                    val parts = json.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+                    val answer = (0 until (parts?.length() ?: 0)).joinToString("\n") { parts?.optJSONObject(it)?.optString("text").orEmpty() }.trim()
+                    answer.ifBlank { "I couldn't answer that. Could you try asking another way?" }
+                }
+                400, 401, 403 -> if (ownKey) "The Gemini key was rejected. Check it in Settings."
+                    else "Buddy could not send that message. Try rewording it."
+                429 -> "Gemini is busy or your quota has been reached. Try again later."
+                else -> "Gemini is unavailable right now. Try again later."
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun content(role: String, text: String) = JSONObject()
+        .put("role", role).put("parts", JSONArray().put(JSONObject().put("text", text)))
 }

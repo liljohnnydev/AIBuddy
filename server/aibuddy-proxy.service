@@ -1,0 +1,19 @@
+[Unit]
+Description=AI Buddy Gemini gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=opc
+WorkingDirectory=/home/opc/aibuddy-proxy
+EnvironmentFile=/etc/aibuddy/secret.env
+ExecStart=/usr/bin/python3 /home/opc/aibuddy-proxy/buddy_proxy.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

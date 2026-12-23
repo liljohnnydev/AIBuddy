@@ -21,6 +21,7 @@ sealed class Screen(val route: String) {
     object Settings : Screen("settings")
     object Lock : Screen("lock")
     object Moments : Screen("moments")
+    object Legal : Screen("legal")
 }
 
 @Composable
@@ -110,6 +111,7 @@ fun SetupNavGraph(
             SettingsScreen(
                 viewModel = viewModel,
                 onNavigateBack = { navController.popBackStack() },
+                onNavigateToLegal = { navController.navigate(Screen.Legal.route) },
                 onRestartOnboarding = {
                     isUnlocked = false
                     navController.navigate(Screen.Onboarding.route) {
@@ -117,6 +119,9 @@ fun SetupNavGraph(
                     }
                 }
             )
+        }
+        composable(route = Screen.Legal.route) {
+            LegalScreen(onNavigateBack = { navController.popBackStack() })
         }
     }
 }

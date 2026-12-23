@@ -5,10 +5,17 @@ import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
 class PreferenceManager(private val context: Context) {
+    private val secretStore = SecretStore(context)
+    private val keyState = MutableStateFlow(secretStore.read())
 
     companion object {
         val USER_NAME = stringPreferencesKey("user_name")
@@ -54,11 +61,11 @@ class PreferenceManager(private val context: Context) {
         val saved = it[ONLINE_MODEL_NAME]
         if (saved == "gemini-2.5-flash" || saved == "gemini-2.5-flash-lite") saved else "gemini-2.5-flash-lite"
     }
-    val geminiApiKey: Flow<String> = context.dataStore.data.map { it[GEMINI_API_KEY] ?: "" }
+    val geminiApiKey = keyState.asStateFlow()
     val genderStyle: Flow<String> = context.dataStore.data.map { it[GENDER_STYLE] ?: "NEUTRAL" }
     val onboardingCompleted: Flow<Boolean> = context.dataStore.data.map { it[ONBOARDING_COMPLETED] ?: false }
     val supportMode: Flow<String> = context.dataStore.data.map { it[SUPPORT_MODE] ?: "HELPER" }
-    val aiType: Flow<String> = context.dataStore.data.map { it[AI_TYPE] ?: "SIMULATED" }
+    val aiType: Flow<String> = context.dataStore.data.map { it[AI_TYPE] ?: "ONLINE" }
 
     val securityType: Flow<String> = context.dataStore.data.map { it[SECURITY_TYPE] ?: "NONE" }
     val securityValue: Flow<String?> = context.dataStore.data.map { it[SECURITY_VALUE] }
@@ -66,7 +73,7 @@ class PreferenceManager(private val context: Context) {
     val securityAnswer: Flow<String?> = context.dataStore.data.map { it[SECURITY_ANSWER] }
 
     val darkModePref: Flow<String> = context.dataStore.data.map { it[DARK_MODE_PREF] ?: "AUTO" }
-    val notificationsEnabled: Flow<Boolean> = context.dataStore.data.map { it[NOTIFICATIONS_ENABLED] ?: true }
+    val notificationsEnabled: Flow<Boolean> = context.dataStore.data.map { it[NOTIFICATIONS_ENABLED] ?: false }
     val gifsEnabled: Flow<Boolean> = context.dataStore.data.map { it[GIFS_ENABLED] ?: true }
     val swearingPreference: Flow<String> = context.dataStore.data.map { it[SWEARING_ALLOWED] ?: "CLEAN" }
 
@@ -93,7 +100,17 @@ class PreferenceManager(private val context: Context) {
 
     suspend fun setBuddyNickname(name: String) { context.dataStore.edit { it[BUDDY_NICKNAME] = name } }
     suspend fun setOnlineModelName(model: String) { context.dataStore.edit { it[ONLINE_MODEL_NAME] = model } }
-    suspend fun setGeminiApiKey(key: String) { context.dataStore.edit { it[GEMINI_API_KEY] = key.trim() } }
+    suspend fun setGeminiApiKey(key: String) {
+        val cleaned = key.trim()
+        withContext(Dispatchers.IO) { secretStore.write(cleaned) }
+        keyState.value = cleaned
+    }
+
+    suspend fun migrateLegacyGeminiKey() {
+        val old = context.dataStore.data.first()[GEMINI_API_KEY] ?: return
+        if (keyState.value.isBlank() && old.isNotBlank()) setGeminiApiKey(old)
+        context.dataStore.edit { it.remove(GEMINI_API_KEY) }
+    }
     suspend fun setGenderStyle(style: String) { context.dataStore.edit { it[GENDER_STYLE] = style } }
     suspend fun setSupportMode(mode: String) { context.dataStore.edit { it[SUPPORT_MODE] = mode } }
     suspend fun setAiType(type: String) { context.dataStore.edit { it[AI_TYPE] = type } }
@@ -132,5 +149,8 @@ class PreferenceManager(private val context: Context) {
 
     suspend fun setSendDebugData(enabled: Boolean) { context.dataStore.edit { it[SEND_DEBUG_DATA] = enabled } }
 
-    suspend fun clearAllData() { context.dataStore.edit { it.clear() } }
+    suspend fun clearAllData() {
+        setGeminiApiKey("")
+        context.dataStore.edit { it.clear() }
+    }
 }

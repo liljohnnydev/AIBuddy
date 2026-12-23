@@ -28,6 +28,7 @@ import com.aibuddy.MainActivity
 import com.aibuddy.data.local.AppDatabase
 import com.aibuddy.data.model.FavoriteMoment
 import com.aibuddy.data.prefs.PreferenceManager
+import com.aibuddy.notifications.NotificationWorker
 import com.aibuddy.util.RemoteLogger
 import com.aibuddy.util.UpdateManager
 import com.aibuddy.util.UpdateResult
@@ -74,7 +75,7 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "HELPER")
 
     val aiType: StateFlow<String> = preferenceManager.aiType
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "SIMULATED")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "ONLINE")
 
     val onlineModelName: StateFlow<String> = preferenceManager.onlineModelName
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "gemini-2.5-flash-lite")
@@ -83,7 +84,7 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
     val notificationsEnabled: StateFlow<Boolean> = preferenceManager.notificationsEnabled
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val gifsEnabled: StateFlow<Boolean> = preferenceManager.gifsEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
@@ -121,6 +122,7 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     init {
+        viewModelScope.launch { preferenceManager.migrateLegacyGeminiKey() }
         // Initialize RemoteLogger with current values
         viewModelScope.launch {
             combine(userName, sendDebugData) { name, enabled ->
@@ -216,10 +218,12 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
         }
     }
 
-    fun setNotificationsEnabled(enabled: Boolean) {
+    fun setNotificationsEnabled(enabled: Boolean, context: Context) {
         viewModelScope.launch {
             RemoteLogger.log("Toggled Notifications: $enabled")
             preferenceManager.setNotificationsEnabled(enabled)
+            if (enabled) NotificationWorker.schedule(context)
+            else WorkManager.getInstance(context).cancelUniqueWork("ai_buddy_notifications")
         }
     }
 
@@ -258,10 +262,11 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
 
     fun toggleAutoUpdate(enabled: Boolean, context: Context) {
         viewModelScope.launch {
-            RemoteLogger.log("Toggled Auto Update: $enabled")
             preferenceManager.setAutoUpdateEnabled(enabled)
             if (enabled) {
-                val request = PeriodicWorkRequestBuilder<UpdateWorker>(24, TimeUnit.HOURS).build()
+                val request = PeriodicWorkRequestBuilder<UpdateWorker>(24, TimeUnit.HOURS)
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .build()
                 WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                     "github_update_check",
                     ExistingPeriodicWorkPolicy.KEEP,
@@ -366,7 +371,13 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
 
     fun manualUpdateCheck(context: Context) {
         viewModelScope.launch {
-            RemoteLogger.log("Manual update check started")
+            val pendingUri = withContext(Dispatchers.IO) {
+                UpdateManager.verifiedDownload(context, UpdateManager.pendingDownloadId(context))
+            }
+            if (pendingUri != null) {
+                context.startActivity(UpdateManager.installIntent(context, pendingUri))
+                return@launch
+            }
             val currentVersion = try {
                 context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
             } catch (e: Exception) {
@@ -374,15 +385,15 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
             }
             when (val result = UpdateManager.checkForUpdate(currentVersion)) {
                 is UpdateResult.NewVersion -> {
-                    RemoteLogger.log("Update found: ${result.info.version}")
-                    UpdateManager.startDownload(context, result.info.downloadUrl)
-                    Toast.makeText(context, "Update started...", Toast.LENGTH_SHORT).show()
+                    val started = UpdateManager.startDownload(context, result.info)
+                    Toast.makeText(context,
+                        if (started) "Downloading update. Tap its notification when ready."
+                        else "Could not start the download.", Toast.LENGTH_LONG).show()
                 }
                 is UpdateResult.UpToDate -> {
                     Toast.makeText(context, "App is up to date", Toast.LENGTH_SHORT).show()
                 }
                 is UpdateResult.Error -> {
-                    RemoteLogger.log("Update check error: ${result.message}")
                     Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -393,10 +404,13 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 val database = AppDatabase.getDatabase(context)
-                val momentsDir = context.getExternalFilesDir("moments")?.canonicalFile
+                val momentsDirs = listOfNotNull(
+                    context.getExternalFilesDir("moments")?.canonicalFile,
+                    File(context.filesDir, "moments").canonicalFile
+                )
                 database.favoriteMomentDao().getAllMoments().first().forEach { moment ->
                     val image = File(moment.imagePath).canonicalFile
-                    if (image.parentFile == momentsDir) image.delete()
+                    if (momentsDirs.any { it == image.parentFile }) image.delete()
                 }
                 database.clearAllTables()
             }
@@ -418,8 +432,12 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
             val success = withContext(Dispatchers.IO) {
                 try {
                     // Remove the local file and database entry. Legacy cloud copies are not touched.
-                    val file = File(moment.imagePath)
-                    if (file.exists()) file.delete()
+                    val file = File(moment.imagePath).canonicalFile
+                    val managedFolders = listOfNotNull(
+                        context.getExternalFilesDir("moments")?.canonicalFile,
+                        File(context.filesDir, "moments").canonicalFile
+                    )
+                    if (managedFolders.any { it == file.parentFile } && file.exists()) file.delete()
 
                     AppDatabase.getDatabase(context).favoriteMomentDao().deleteMoment(moment.id)
                     true
@@ -431,23 +449,5 @@ class MainViewModel(private val preferenceManager: PreferenceManager) : ViewMode
         }
     }
 
-    fun downloadImageFromCloud(context: Context, url: String, fileName: String) {
-        try {
-            RemoteLogger.log("Downloading image from cloud: $url")
-            val request = DownloadManager.Request(Uri.parse(url))
-                .setTitle("Downloading Moment")
-                .setDescription("Saving image to gallery")
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_PICTURES, fileName)
-                .setAllowedOverMetered(true)
-                .setAllowedOverRoaming(true)
 
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.enqueue(request)
-            Toast.makeText(context, "Download started...", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            RemoteLogger.log("Download failed: ${e.message}")
-            Toast.makeText(context, "Download failed: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
 }

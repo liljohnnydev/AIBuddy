@@ -2,16 +2,19 @@ package com.aibuddy.util
 
 import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
-import android.util.Log
+import android.provider.Settings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import java.security.MessageDigest
 
-data class UpdateInfo(val version: String, val downloadUrl: String)
+data class UpdateInfo(val version: String, val downloadUrl: String, val sha256: String)
 
 sealed class UpdateResult {
     data class NewVersion(val info: UpdateInfo) : UpdateResult()
@@ -20,107 +23,140 @@ sealed class UpdateResult {
 }
 
 object UpdateManager {
-    private const val TAG = "UpdateManager"
-
-    private const val REPO_OWNER = "liljohnnydev"
-    private const val REPO_NAME = "AIBuddy"
-    private const val GITHUB_API_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
+    private const val RELEASE_API = "https://api.github.com/repos/liljohnnydev/AIBuddy/releases/latest"
+    private const val ASSET_PREFIX = "https://github.com/liljohnnydev/AIBuddy/releases/download/"
+    private const val PREFS = "buddy_updates"
+    private const val DOWNLOAD_ID = "download_id"
+    private const val DIGEST = "sha256"
 
     suspend fun checkForUpdate(currentVersion: String): UpdateResult = withContext(Dispatchers.IO) {
+        val connection = (URL(RELEASE_API).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10000
+            readTimeout = 10000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "AI-Buddy-Android")
+        }
         try {
-            val url = URL(GITHUB_API_URL)
-            val connection = url.openConnection() as HttpURLConnection
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("Accept", "application/vnd.github.v3+json")
-            // GitHub API requires a User-Agent header
-            connection.setRequestProperty("User-Agent", "AI-Buddy-App")
-            connection.connectTimeout = 10000
-            connection.readTimeout = 10000
-
-            val responseCode = connection.responseCode
-            if (responseCode == HttpURLConnection.HTTP_NOT_FOUND) {
-                Log.e(TAG, "Repository or release not found: $GITHUB_API_URL")
-                return@withContext UpdateResult.Error("Repository or release not found.")
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                return@withContext UpdateResult.Error("Could not check for updates. Try again later.")
             }
+            val release = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+            val version = release.optString("tag_name").removePrefix("v")
+            val latest = parseVersion(version)
+                ?: return@withContext UpdateResult.Error("The latest release has an invalid version tag.")
+            val current = parseVersion(currentVersion)
+                ?: return@withContext UpdateResult.Error("This build has an invalid version number.")
+            if (compareVersions(latest, current) <= 0) return@withContext UpdateResult.UpToDate
 
-            if (responseCode != HttpURLConnection.HTTP_OK) {
-                val errorStream = connection.errorStream?.bufferedReader()?.use { it.readText() }
-                Log.e(TAG, "GitHub API error $responseCode: $errorStream")
-                return@withContext UpdateResult.Error("Error checking for updates ($responseCode).")
+            val assets = release.optJSONArray("assets")
+                ?: return@withContext UpdateResult.Error("The release has no APK.")
+            for (index in 0 until assets.length()) {
+                val asset = assets.optJSONObject(index) ?: continue
+                if (!asset.optString("name").endsWith(".apk", ignoreCase = true)) continue
+                val url = asset.optString("browser_download_url")
+                val digest = asset.optString("digest").removePrefix("sha256:")
+                if (!url.startsWith(ASSET_PREFIX) || !digest.matches(Regex("[0-9a-fA-F]{64}"))) {
+                    return@withContext UpdateResult.Error("The release APK could not be verified.")
+                }
+                return@withContext UpdateResult.NewVersion(UpdateInfo(version, url, digest.lowercase()))
             }
+            UpdateResult.Error("The release has no APK.")
+        } catch (_: Exception) {
+            UpdateResult.Error("Could not check for updates. Check your connection.")
+        } finally {
+            connection.disconnect()
+        }
+    }
 
-            val response = connection.inputStream.bufferedReader().use { it.readText() }
-            val json = JSONObject(response)
+    internal fun parseVersion(value: String): List<Int>? {
+        val match = Regex("^v?(\\d+)\\.(\\d+)\\.(\\d+)$").matchEntire(value.trim()) ?: return null
+        return match.groupValues.drop(1).map { it.toIntOrNull() ?: return null }
+    }
 
-            if (!json.has("tag_name")) {
-                Log.e(TAG, "Response missing tag_name.")
-                return@withContext UpdateResult.Error("No releases found in repository.")
-            }
+    internal fun compareVersions(left: List<Int>, right: List<Int>): Int {
+        for (index in 0..2) {
+            val result = left[index].compareTo(right[index])
+            if (result != 0) return result
+        }
+        return 0
+    }
 
-            val latestTag = json.getString("tag_name").removePrefix("v").trim()
-            val cleanCurrent = currentVersion.removePrefix("v").trim()
-
-            if (isNewerVersion(cleanCurrent, latestTag)) {
-                val assets = json.getJSONArray("assets")
-                var downloadUrl: String? = null
-
-                // Look for an APK file in the assets
-                for (i in 0 until assets.length()) {
-                    val asset = assets.getJSONObject(i)
-                    val name = asset.getString("name")
-                    if (name.endsWith(".apk", ignoreCase = true)) {
-                        downloadUrl = asset.getString("browser_download_url")
-                        break
+    fun startDownload(context: Context, update: UpdateInfo): Boolean {
+        if (!update.downloadUrl.startsWith(ASSET_PREFIX) ||
+            !update.sha256.matches(Regex("[0-9a-f]{64}"))) return false
+        return try {
+            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val previous = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val previousId = previous.getLong(DOWNLOAD_ID, -1L)
+            if (previousId >= 0 && previous.getString(DIGEST, null) == update.sha256) {
+                manager.query(DownloadManager.Query().setFilterById(previousId)).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                        if (status == DownloadManager.STATUS_PENDING ||
+                            status == DownloadManager.STATUS_RUNNING ||
+                            status == DownloadManager.STATUS_PAUSED) return true
+                        if (status == DownloadManager.STATUS_SUCCESSFUL &&
+                            verifiedDownload(context, previousId) != null) return true
                     }
                 }
-
-                if (downloadUrl != null) {
-                    UpdateResult.NewVersion(UpdateInfo(latestTag, downloadUrl))
-                } else {
-                    Log.e(TAG, "No assets found in release.")
-                    UpdateResult.Error("Release found but no download files available.")
-                }
-            } else {
-                UpdateResult.UpToDate
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to check for updates", e)
-            UpdateResult.Error("Connection failed: ${e.localizedMessage}")
-        }
-    }
-
-    private fun isNewerVersion(current: String, latest: String): Boolean {
-        if (current == latest) return false
-
-        val currentParts = current.split(".").mapNotNull { it.takeWhile { c -> c.isDigit() }.toIntOrNull() }
-        val latestParts = latest.split(".").mapNotNull { it.takeWhile { l -> l.isDigit() }.toIntOrNull() }
-
-        val maxLength = maxOf(currentParts.size, latestParts.size)
-        for (i in 0 until maxLength) {
-            val c = if (i < currentParts.size) currentParts[i] else 0
-            val l = if (i < latestParts.size) latestParts[i] else 0
-            if (l > c) return true
-            if (l < c) return false
-        }
-        return false
-    }
-
-    fun startDownload(context: Context, url: String) {
-        try {
-            val request = DownloadManager.Request(Uri.parse(url))
-                .setTitle("AI Buddy Update")
-                .setDescription("Downloading version update...")
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                // Use public downloads directory to ensure installer has access
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "aibuddy_update.apk")
-                .setAllowedOverMetered(true)
-                .setAllowedOverRoaming(true)
+            val request = DownloadManager.Request(Uri.parse(update.downloadUrl))
+                .setTitle("AI Buddy ${update.version}")
+                .setDescription("Verified update APK")
                 .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalFilesDir(
+                    context,
+                    Environment.DIRECTORY_DOWNLOADS,
+                    "buddy-${update.version}-${System.currentTimeMillis()}.apk"
+                )
+            val id = manager.enqueue(request)
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putLong(DOWNLOAD_ID, id)
+                .putString(DIGEST, update.sha256)
+                .apply()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.enqueue(request)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start download", e)
+    fun pendingDownloadId(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(DOWNLOAD_ID, -1L)
+
+    fun verifiedDownload(context: Context, id: Long): Uri? {
+        val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (id < 0 || preferences.getLong(DOWNLOAD_ID, -1L) != id) return null
+        val expected = preferences.getString(DIGEST, null) ?: return null
+        val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        manager.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+            if (status != DownloadManager.STATUS_SUCCESSFUL) return null
+        }
+        val uri = manager.getUriForDownloadedFile(id) ?: return null
+        val hash = MessageDigest.getInstance("SHA-256")
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                hash.update(buffer, 0, count)
+            }
+        } ?: return null
+        val actual = hash.digest().joinToString("") { "%02x".format(it) }
+        return uri.takeIf { actual.equals(expected, ignoreCase = true) }
+    }
+
+    fun installIntent(context: Context, apkUri: Uri): Intent {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()) {
+            return Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}"))
+        }
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 }

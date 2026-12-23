@@ -1,23 +1,38 @@
 # AI Buddy
 
-An Android companion app with chat, a diary, favorite moments and local settings. The Android Studio source is now in this repository. The old APK was removed from the current revision because it contains embedded credentials.
+AI Buddy is a small Android app for conversation, a private diary, mood check-ins, and saved moments.
 
-Download the current APK from the [v2.1.0 release](https://github.com/liljohnnydev/AIBuddy/releases/tag/v2.1.0).
+[Download the current APK](https://github.com/liljohnnydev/AIBuddy/releases/latest)
+
+## What it does
+
+- **Chat:** Talk to Buddy through the hosted Gemini service, use your own Gemini key, or switch to simple offline replies.
+- **Diary and moods:** Write and check in without an account. Entries stay on your device.
+- **Moments:** Take or import photos and keep them locally. The old image host is no longer used.
+- **Updates:** Check GitHub releases in Settings or enable daily checks. The APK is checked against its SHA-256 digest before Android offers to install it.
+
+The interface uses a short home screen and a focused settings page. Notifications are optional. [Privacy](PRIVACY.md) and [terms](TERMS.md) are available in the app and here.
+
+## Install
+
+Download the APK from the latest release and open it on an Android 8.0 or newer device. Android may ask you to allow installation from your browser or file manager. If you already have the v2.1.0 release installed, the new APK uses the same package name and signing certificate, so it can update it in place.
+
+The hosted chat service has usage limits. For direct use of your own key, add it under **Settings → Personal Gemini key**. That key is encrypted with Android Keystore and is not included in the APK. Offline replies need no network connection.
 
 ## Build
 
-Install JDK 21 and Android SDK 35. Run `./gradlew assembleDebug` (or `gradlew.bat assembleDebug` on Windows). The APK is written to `app/build/outputs/apk/debug/`. GitHub Actions also builds an APK artifact on pushes.
+Install JDK 21 and Android SDK 35, then run:
 
-## Use
+```sh
+./gradlew assembleDebug
+```
 
-The app starts in simulated chat mode, which works offline. To use online Gemini chat, choose **Online** in Settings, enter your own Gemini API key, and select a supported model. The key is stored in this app's private settings on your device and sent to Google's API during online chat. It is not embedded in the APK. Removing app data clears the key.
+On Windows, run `gradlew.bat assembleDebug`. The output is at `app/build/outputs/apk/debug/app-debug.apk`. GitHub Actions builds a debug artifact for verification; it is signed with a different temporary key and will not update the release APK.
 
-Moments are saved on the device. The old hardcoded image upload service was removed. Optional diagnostics now stay on the device and omit chat text. Cloud backups are disabled for the app. Existing cloud copies from older versions are not deleted by these changes.
+## Hosted chat
 
-## Updates and installation
+`server/buddy_proxy.py` is the small gateway behind `https://ai.liljohnny.xyz/buddy/chat`. It keeps the shared Google key on the server, accepts only the chat route, limits request size and rate, and does not log conversation bodies. The app can also send directly to Google when a user supplies a personal key. To run your own gateway, set `GEMINI_API_KEY` in a private environment file and serve the script behind HTTPS. Do not put that key in Android source or Git.
 
-The in-app update check looks for an APK in the latest GitHub release. The v2.1.0 release APK is built locally with the same signing certificate and package ID as the existing `Stable2` release, with a higher version code, so it can update that release in place. The GitHub Actions artifact is signed with a different temporary debug key and is for build verification or fresh installs only. A durable release signing key and automated signed release pipeline are still needed. Back up important local data before upgrading.
+## Notes
 
-## Credential history
-
-The original Android Studio project and historical APK contained an image hosting key and a Discord webhook URL. They were removed from the current source, but old copies and Git history can still expose them. Rotate both credentials at their providers.
+Older versions uploaded moments and contained an image hosting key and a Discord webhook URL. Current source and releases no longer use either service. Old uploaded copies are outside the app's control. Rotate the historical credentials if they are still active.
